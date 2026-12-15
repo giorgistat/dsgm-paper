@@ -1,78 +1,62 @@
+rm(list = ls())
 library(MASS)
 library(sf)
 library(RiskMap)
 
+age_col <- "age"
+age_min <- 5;  age_max <- 14
+min_pos <- 5                                # minimum positives per survey
+
 # =============================================================================
-# 1. LOAD AND PREPARE DATA
+# 1. LOAD AND PREPARE DATA (children aged 5-14, as in the model fits)
 # =============================================================================
 sth <- read.csv("sth_ken_pi_sw.csv")
 sth <- sth[complete.cases(sth[, c("longitude", "latitude", "hkepg")]), ]
+sth$age <- as.numeric(sth[[age_col]])
+sth <- sth[!is.na(sth$age) & sth$age >= age_min & sth$age <= age_max, ]
 
 sth <- st_as_sf(sth, coords = c("longitude", "latitude"), crs = 4326)
 data_utm <- propose_utm(sth)
 sth <- st_transform(sth, crs = data_utm)
 sth$year <- as.numeric(substr(sth$surveydate, 7, 10))
-
-sth$hkw_pos <- as.integer(sth$hkepg > 0)
-
-sth$x <- st_coordinates(sth)[, 1]
-sth$y <- st_coordinates(sth)[, 2]
+sth$x    <- st_coordinates(sth)[, 1]
+sth$y    <- st_coordinates(sth)[, 2]
+sth$raw  <- round(sth$hkepg / 12)          # raw egg counts, duplicate Kato-Katz
 
 sth_df <- st_drop_geometry(sth)
 
-# Compute group-level stats and fit NB to each school-year
-school_year_groups <- split(sth_df, list(sth_df$x, sth_df$y, sth_df$year), drop = TRUE)
+# =============================================================================
+# 2. NEGATIVE BINOMIAL FIT FOR EACH SURVEY (location x year)
+#    Surveys with at least min_pos positives and two zeros, so that the
+#    aggregation parameter can be estimated reliably
+# =============================================================================
+surveys <- split(sth_df, list(sth_df$x, sth_df$y, sth_df$year), drop = TRUE)
 
-results <- lapply(school_year_groups, function(g) {
-  epg <- g$hkepg
-  n   <- length(epg)
-  mn  <- mean(epg)
-  pv  <- mean(epg > 0)
-
-  # Need enough observations and at least some positives and some zeros
-  # to identify both mean and overdispersion
-  if (n < 10 || sum(epg > 0) < 2 || sum(epg == 0) < 2) return(NULL)
-
-  fit <- tryCatch(
-    fitdistr(epg, "negative binomial"),
-    error = function(e) NULL
-  )
+results <- lapply(surveys, function(g) {
+  y <- g$raw
+  n <- length(y)
+  if (n < 10 || sum(y > 0) < min_pos || sum(y == 0) < 2) return(NULL)
+  fit <- tryCatch(fitdistr(y, "negative binomial"), error = function(e) NULL)
   if (is.null(fit)) return(NULL)
-
-  data.frame(
-    n       = n,
-    mean    = mn,
-    prev    = pv,
-    omega   = fit$estimate["size"],
-    omega_se = fit$sd["size"]
-  )
+  data.frame(n = n, mean_epg = 12 * mean(y), prev = mean(y > 0),
+             omega = unname(fit$estimate["size"]),
+             omega_se = unname(fit$sd["size"]))
 })
-
 results_df <- do.call(rbind, Filter(Negate(is.null), results))
+message(sprintf("%d of %d surveys with at least %d positives and a negative binomial fit",
+                nrow(results_df), length(surveys), min_pos))
 
-# Plot
+# =============================================================================
+# 3. PLOT
+# =============================================================================
+fit_lm <- lm(log(omega) ~ log(mean_epg), data = results_df)
+print(summary(fit_lm)$coefficients)
+
 pdf("agg_vs_mean.pdf", width = 8, height = 8)
-plot(log(results_df$mean + 1), log(results_df$omega),
-     xlab = "mean eggs per gram (log scale)",
-     ylab = expression("Aggregation parameter (log scale)"),
+plot(log(results_df$mean_epg), log(results_df$omega),
+     xlab = "Mean eggs per gram (log scale)",
+     ylab = "Aggregation parameter (log scale)",
      pch  = 20,
      cex  = sqrt(results_df$n) / max(sqrt(results_df$n)) * 2)
-abline(lm(log(omega) ~ log(mean + 1), data = results_df), col = "red")
+abline(fit_lm, col = "red")
 dev.off()
-
-# How many groups in total
-length(school_year_groups)
-
-# Names of the groups (location_year combinations)
-head(names(school_year_groups))
-
-# Look at one specific group
-school_year_groups[[1]]
-
-# Or by name if you know the location-year
-school_year_groups[["123456.78_987654.32_2015"]]
-
-# See the size of each group
-group_sizes <- sapply(school_year_groups, nrow)
-table(group_sizes)  # distribution of group sizes
-sort(group_sizes)   # ordered from smallest to largest

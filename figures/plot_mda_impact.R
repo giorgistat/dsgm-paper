@@ -1,118 +1,133 @@
 # =============================================================================
-# MDA temporal decay: worm burden vs prevalence
+# MDA temporal decay: worm burden vs prevalence,
+# under constant and density-dependent aggregation
 #
-# Core message:
-#   MDA reduces worm burden by the SAME relative amount regardless of baseline.
-#   But the same relative worm burden reduction produces DIFFERENT relative
-#   prevalence reductions depending on baseline endemicity.
+# Panel (a): constant omega
+# Panel (b): density-dependent omega = omega0 * mu^xi
 #
-# Two panels, time on x-axis:
-#   Panel A: Relative worm burden  mu(t)/mu*  — one curve for all baselines
-#   Panel B: Relative prevalence   p(t)/p*    — different curve per baseline
+# In each panel the black dashed line is the mean worm burden relative to
+# baseline (identical for all baselines and in both panels). Coloured lines
+# are prevalence relative to baseline for three baseline endemicity levels.
+# With constant omega, prevalence never falls by more than worm burden.
+# With density-dependent omega, it can, especially at low endemicity.
 # =============================================================================
 library(ggplot2)
 library(dplyr)
 library(patchwork)
 
 # ------ Model parameters ------------------------------------------------------
-omega   <- 0.5     # NB aggregation
 alpha   <- 1.0     # per-worm output rate
-alpha_W <- 0.6     # immediate worm burden reduction from MDA
-gamma_W <- 2.0     # recovery timescale (years)
+delta   <- 0.6     # immediate proportional reduction in mean worm burden
+kappa   <- 2.0     # recovery timescale (years)
+omega_c <- 0.5     # constant aggregation parameter (panel a)
+xi      <- 1.5     # strength of density dependence (panel b)
 
 # ------ Functions -------------------------------------------------------------
-# MDA decay: proportion of baseline worm burden remaining at time t post-MDA
-phi <- function(t) 1 - alpha_W * exp(-t / gamma_W)
+# Proportion of baseline mean worm burden remaining t years after one round
+r_fun <- function(t) 1 - delta * exp(-t / kappa)
 
-# Prevalence from mean worm burden
-prev <- function(mu) 1 - (omega / (omega + mu * (1 - exp(-alpha))))^omega
-
-# Invert: mu from prevalence
-mu_from_prev <- function(p0) {
-  omega * ((1 - p0)^(-1 / omega) - 1) / (1 - exp(-alpha))
+# Prevalence for given mean worm burden and aggregation
+prev <- function(mu, omega) {
+  1 - (omega / (omega + mu * (1 - exp(-alpha))))^omega
 }
 
-# ------ Three baseline levels -------------------------------------------------
+# Baseline mean worm burden giving prevalence p0, constant omega (closed form)
+mu_from_prev_const <- function(p0) {
+  omega_c * ((1 - p0)^(-1 / omega_c) - 1) / (1 - exp(-alpha))
+}
+
+# omega0 chosen so that omega = omega_c at the medium baseline (p* = 40%),
+# making the two panels directly comparable
+omega0 <- omega_c / mu_from_prev_const(0.40)^xi
+omega_dd <- function(mu) omega0 * mu^xi
+
+# Baseline mean worm burden giving prevalence p0, density-dependent omega
+mu_from_prev_dd <- function(p0) {
+  uniroot(function(m) prev(m, omega_dd(m)) - p0,
+          lower = 1e-8, upper = 1e4, tol = 1e-12)$root
+}
+
+# ------ Baselines -------------------------------------------------------------
 baselines <- data.frame(
-  label = c("Low (p* = 10%)", "Medium (p* = 40%)", "High (p* = 75%)"),
+  label  = c("Low (p* = 10%)", "Medium (p* = 40%)", "High (p* = 75%)"),
   p_star = c(0.10, 0.40, 0.75)
-) |>
-  mutate(mu_star = mu_from_prev(p_star))
+)
 
 cols <- c("Low (p* = 10%)"    = "#2166AC",
           "Medium (p* = 40%)" = "#F4A582",
           "High (p* = 75%)"   = "#B2182B")
 
-# ------ Time grid (years since MDA) ------------------------------------------
 t_seq <- seq(0, 8, length.out = 400)
 
-# ------ Build data frame ------------------------------------------------------
-df <- lapply(seq_len(nrow(baselines)), function(k) {
-  mu_star <- baselines$mu_star[k]
-  p_star  <- baselines$p_star[k]
-  data.frame(
-    t            = t_seq,
-    label        = baselines$label[k],
-    rel_mu       = phi(t_seq),                               # same for all k
-    rel_prev     = prev(mu_star * phi(t_seq)) / p_star       # differs by k
-  )
-}) |> bind_rows() |>
-  mutate(label = factor(label, levels = baselines$label))
+# ------ Build data ------------------------------------------------------------
+make_df <- function(scenario) {
+  lapply(seq_len(nrow(baselines)), function(k) {
+    p_star <- baselines$p_star[k]
+    if (scenario == "constant") {
+      mu_star <- mu_from_prev_const(p_star)
+      mu_t    <- mu_star * r_fun(t_seq)
+      p_t     <- prev(mu_t, omega_c)
+    } else {
+      mu_star <- mu_from_prev_dd(p_star)
+      mu_t    <- mu_star * r_fun(t_seq)
+      p_t     <- prev(mu_t, omega_dd(mu_t))
+    }
+    data.frame(t = t_seq, label = baselines$label[k],
+               rel_prev = p_t / p_star)
+  }) |>
+    bind_rows() |>
+    mutate(label = factor(label, levels = baselines$label))
+}
+
+df_const <- make_df("constant")
+df_dd    <- make_df("dd")
+df_burden <- data.frame(t = t_seq, rel_mu = r_fun(t_seq))
 
 theme_paper <- theme_bw(base_size = 11) +
   theme(panel.grid.minor = element_blank(),
         legend.position  = "bottom",
         legend.title     = element_blank())
 
-# ------ Panel A: relative worm burden ----------------------------------------
-# All three curves are identical — plot just one line with a note
-df_a <- df |> filter(label == "Low (p* = 10%)")
+make_panel <- function(df, title) {
+  ggplot() +
+    geom_hline(yintercept = 100, linetype = "dotted", colour = "grey60") +
+    geom_line(data = df_burden,
+              aes(x = t, y = rel_mu * 100, linetype = "Mean worm burden"),
+              colour = "black", linewidth = 0.9) +
+    geom_line(data = df,
+              aes(x = t, y = rel_prev * 100, colour = label),
+              linewidth = 1.0) +
+    scale_colour_manual(values = cols) +
+    scale_linetype_manual(values = c("Mean worm burden" = "dashed")) +
+    scale_x_continuous(breaks = 0:8) +
+    scale_y_continuous(limits = c(20, 105), breaks = seq(20, 100, 20)) +
+    labs(x = "Years since MDA",
+         y = "Relative to baseline (%)",
+         title = title) +
+    guides(linetype = guide_legend(order = 1),
+           colour   = guide_legend(order = 2)) +
+    theme_paper
+}
 
-p_a <- ggplot(df_a, aes(x = t, y = rel_mu * 100)) +
-  geom_hline(yintercept = 100, linetype = "dotted", colour = "grey60") +
-  geom_line(linewidth = 1.1, colour = "grey20") +
-  scale_x_continuous(breaks = 0:8) +
-  scale_y_continuous(limits = c(38, 105), breaks = seq(0, 100, 20)) +
-  labs(x     = "Years since MDA",
-       y     = expression("Worm burden relative to baseline (%)"),
-       title = "(a) Relative change in worm burden") +
-  annotate("text", x = 5, y = 15,
-           label = "Identical decay regardless\nof baseline endemicity",
-           size = 3.2, colour = "grey30") +
-  theme_paper
+p_a <- make_panel(df_const, expression("(a) Constant " * omega))
+p_b <- make_panel(df_dd, bquote("(b) Density-dependent " * omega ))
 
-# ------ Panel B: relative prevalence -----------------------------------------
-p_b <- ggplot(df, aes(x = t, y = rel_prev * 100, colour = label)) +
-  geom_hline(yintercept = 100, linetype = "dotted", colour = "grey60") +
-  geom_line(linewidth = 1.0) +
-  scale_colour_manual(values = cols) +
-  scale_x_continuous(breaks = 0:8) +
-  scale_y_continuous(limits = c(38, 105), breaks = seq(0, 100, 20)) +
-  labs(x     = "Years since MDA",
-       y     = expression("Prevalence relative to baseline (%)"),
-       title = "(b) Relative change in prevalence") +
-  theme_paper
-
-# ------ Combine ---------------------------------------------------------------
-combined <- p_a | p_b
+combined <- (p_a | p_b) + plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
 
 ggsave("mda_prevalence_illustration.pdf",
        plot = combined, width = 11, height = 5, device = cairo_pdf)
 ggsave("mda_prevalence_illustration.png",
        plot = combined, width = 11, height = 5, dpi = 300)
 
-# ------ Print reduction at peak effect (t -> 0+) and at t = 2 years ----------
-cat("\n=== Worm burden and prevalence reductions at t = 0+ (immediate) ===\n")
-cat(sprintf("Worm burden: %.1f%% of baseline (same for all)\n",
-            phi(0.001) * 100))
-cat(sprintf("\n%-22s  Prevalence at t=0+  Prevalence at t=2y\n", "Baseline"))
+# ------ Immediate effect (t = 0+) ---------------------------------------------
+cat(sprintf("\nMean worm burden immediately after MDA: %.1f%% of baseline\n",
+            r_fun(0) * 100))
+cat(sprintf("omega0 = %.3f, xi = %.1f\n\n", omega0, xi))
+cat(sprintf("%-20s %18s %22s\n", "Baseline",
+            "Constant omega", "Density-dependent"))
 for (k in seq_len(nrow(baselines))) {
-  mu_star <- baselines$mu_star[k]
-  p_star  <- baselines$p_star[k]
-  p0 <- prev(mu_star * phi(0.001)) / p_star * 100
-  p2 <- prev(mu_star * phi(2))     / p_star * 100
-  cat(sprintf("%-22s  %4.1f%%               %4.1f%%\n",
-              baselines$label[k], p0, p2))
+  cat(sprintf("%-20s %17.1f%% %21.1f%%\n", baselines$label[k],
+              df_const$rel_prev[df_const$label == baselines$label[k]][1] * 100,
+              df_dd$rel_prev[df_dd$label == baselines$label[k]][1] * 100))
 }
-cat(sprintf("\nalpha_W=%.1f  gamma_W=%.1f  omega=%.1f  alpha=%.1f\n",
-            alpha_W, gamma_W, omega, alpha))

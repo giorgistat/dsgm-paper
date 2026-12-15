@@ -1,18 +1,17 @@
 # =============================================================================
-# TEST SCRIPT FOR dsgm + dast FUNCTIONS (intensity + prevalence)
+# TEST SCRIPT FOR dsgm (intensity + prevalence) WITH STANDARDISATION FACTOR
 # =============================================================================
 rm(list = ls())
 set.seed(12345)
 library(sf)
-library(RiskMap)
+library(RiskMapNTDtest)
 
 # =============================================================================
 # 1. LOAD AND PREPARE DATA
 # =============================================================================
 sth <- read.csv("sth_ken_pi_sw.csv")
 sth <- sth[complete.cases(sth[, c("longitude", "latitude", "hkepg")]), ]
-# sth <- sth[sample(1:nrow(sth), 300),]
-fit <- readRDS("fit_sth.rds")
+fit <- readRDS("fit_sth_dsgm.rds")
 sth <- st_as_sf(sth, coords = c("longitude", "latitude"), crs = 4326)
 data_utm <- propose_utm(sth)
 sth <- st_transform(sth, crs = data_utm)
@@ -20,6 +19,19 @@ sth$year <- as.numeric(substr(sth$surveydate, 7, 10))
 sth$hkw_pos <- as.integer(sth$hkepg > 0)
 sth$x <- st_coordinates(sth)[, 1]
 sth$y <- st_coordinates(sth)[, 2]
+
+# -----------------------------------------------------------------------------
+# Standardisation factor and raw egg counts
+#   v = 1000 / (41.7 * n_smears): 24 for one smear, 12 for duplicate smears
+#   (12 is used rather than 11.99 because EPG was recorded as count x 12)
+# -----------------------------------------------------------------------------
+sth$v   <- 12
+sth$raw <- sth$hkepg / sth$v
+
+# Check that EPG is a whole multiple of v; non-zero entries below mean a
+# different multiplier was used for some records
+print(table(sth$hkepg %% sth$v))
+sth$raw <- round(sth$raw)
 
 # =============================================================================
 # 2. READ MDA DATA
@@ -48,12 +60,13 @@ sth$key              <- NULL
 
 # =============================================================================
 # 4. WARM-START FROM EXISTING FIT
+#    rho is EPG per worm in both the old and the new parameterisation
 # =============================================================================
-par0_vary        <- fit$model_params   # pull beta, k, rho, sigma2, phi, alpha_W, gamma_W
-par0_vary$omega1 <- 0.5               # add starting value for the new slope parameter
+par0_vary <- fit$model_params
+if (is.null(par0_vary$omega1)) par0_vary$omega1 <- 0.5
 
 # =============================================================================
-# 5. FIT WITH VARYING OMEGA
+# 5. FIT WITH VARYING OMEGA AND KNOWN STANDARDISATION FACTOR
 # =============================================================================
 pen <- penalty_to_dsgm(make_penalty(
   alpha_a    = 27*3, alpha_b = 9*3,
@@ -61,25 +74,26 @@ pen <- penalty_to_dsgm(make_penalty(
   gamma_mean = log(10), gamma_sd = 0.2
 ))
 
-for(i in 1:10) {
-  
+for (i in 1:10) {
+
   fit_vary_k <- dsgm(
-    hkepg ~ gp(sf),
-    data         = sth,
-    time         = year,
-    mda_times    = mda_times,
-    int_mat      = intervention,
-    penalty      = pen,
+    raw ~ gp(sf),
+    data             = sth,
+    std_factor       = v,
+    time             = year,
+    mda_times        = mda_times,
+    int_mat          = intervention,
+    penalty          = pen,
     intensity_family = "negbin",
-    vary_k       = TRUE,
-    omega1_start = 0.5,
-    par0         = par0_vary,
-    n_samples    = 1000,
-    n_warmup     = 1000,
-    n_chains     = 1,
-    adapt_delta  = 0.9,
-    messages     = TRUE
+    vary_k           = TRUE,
+    omega1_start     = 0.5,
+    par0             = par0_vary,
+    n_samples        = 1000,
+    n_warmup         = 1000,
+    n_chains         = 1,
+    adapt_delta      = 0.9,
+    messages         = TRUE
   )
   par0_vary <- coef(fit_vary_k)
-  saveRDS(fit_vary_k, paste0("fit_sth_vary_k_",i,".rds"))
+  saveRDS(fit_vary_k, paste0("fit_sth_std_vary_k_", i, ".rds"))
 }

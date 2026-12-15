@@ -1,8 +1,9 @@
 # =============================================================================
 # Motivating examples — two separate figures, each with 3 panels
 #
-# Figure 1 (STH):  (a) prevalence map  |  (b) intensity map  |  (c) mean-variance
-# Figure 2 (LF):   (d) MF map          |  (e) ICT map        |  (f) MF vs ICT scatter
+# Figure 1 (STH):  (a) prevalence map  |  (b) intensity map (EPG)
+#                  (c) mean-variance of raw egg counts
+# Figure 2 (LF):   (a) MF map          |  (b) ICT map  |  (c) MF vs ICT scatter
 # =============================================================================
 library(sf)
 library(ggplot2)
@@ -11,10 +12,18 @@ library(rgeoboundaries)
 library(rnaturalearth)
 library(patchwork)
 
-fit_sth <- readRDS("fit_sth.rds")
-fit_lf  <- readRDS("lf_fit.rds")
+fit_sth <- readRDS("hookworm/Data/fit_sth_dsgm.rds")
+fit_lf  <- readRDS("lf/lf_fit_pois.rds")
 sth     <- fit_sth$data_sf
 lf      <- fit_lf$data_sf
+
+# Duplicate Kato-Katz: EPG = 12 x (sum of raw counts over the two smears).
+# Keep EPG as it is and derive the raw count in a separate column.
+sth$raw <- sth$hkepg / 12
+if (any(abs(sth$raw - round(sth$raw)) > 1e-8, na.rm = TRUE)) {
+  warning("Some EPG values are not multiples of 12; check the conversion factor.")
+}
+sth$raw <- round(sth$raw)
 
 theme_paper <- theme_bw(base_size = 11) +
   theme(panel.grid.minor  = element_blank(),
@@ -34,8 +43,8 @@ prev_scale_pct <- function(name = "Prevalence\n(%)") {
 kenya   <- geoboundaries(country = "Kenya", adm_lvl = "adm1")
 kenya   <- st_transform(kenya, st_crs(sth))
 adm_hit <- st_filter(kenya, sth)
-sw_kenya <- c("Bungoma", "Kakamega", "Busia", "Vihiga", "Kericho", 
-              "Kisumu", "Bomet", "Kisii", "Nyamira", 
+sw_kenya <- c("Bungoma", "Kakamega", "Busia", "Vihiga", "Kericho",
+              "Kisumu", "Bomet", "Kisii", "Nyamira",
               "Homa Bay", "Migori")
 
 adm_hit <- adm_hit[adm_hit$shapeName %in% sw_kenya, ]
@@ -53,14 +62,14 @@ sth_schools <- sth |>
   st_drop_geometry() |>
   group_by(schoolcode) |>
   summarise(
-    prev      = mean(hkepg > 0) * 100,
-    intensity = mean(hkepg, na.rm = TRUE),
+    prev      = mean(raw > 0) * 100,
+    intensity = mean(hkepg, na.rm = TRUE),   # mean EPG for panel (b)
     lon       = mean(x),
     lat       = mean(y),
     .groups   = "drop"
   ) |>
   st_as_sf(coords = c("lon", "lat"), crs = st_crs(sth)) |>
-  st_filter(adm_hit)                          # <-- add this line
+  st_filter(adm_hit)
 
 # =============================================================================
 # FIGURE 1 — STH
@@ -81,7 +90,7 @@ p_a <- ggplot() +
   theme_paper +
   theme(axis.title = element_blank(), legend.position = "right")
 
-# Panel b — intensity map
+# Panel b — intensity map (mean EPG, log scale)
 p_b <- ggplot() +
   geom_sf(data = adm_hit,
           fill = "grey92", colour = "grey60", linewidth = 0.25) +
@@ -91,19 +100,19 @@ p_b <- ggplot() +
     colours = c("#2166AC", "#92C5DE", "#F7F7F7", "#F4A582", "#B2182B"),
     name    = "Mean EPG\n(log scale)",
     trans   = "log10",
-    breaks  = c(1, 5, 20, 100, 500),
-    labels  = c("0", "4", "19", "99", "499")
+    breaks  = c(1, 11, 101, 1001),
+    labels  = c("0", "10", "100", "1000")
   ) +
   labs(title = "(b) Hookworm intensity (mean EPG)") +
   theme_paper +
   theme(axis.title = element_blank(), legend.position = "right")
 
-# Panel c — mean vs variance
+# Panel c — mean vs variance of raw egg counts (sum over the two smears)
 mv_df <- sth |>
   st_drop_geometry() |>
   group_by(schoolcode, year) |>
-  summarise(mu = mean(hkepg),
-            v  = var(hkepg),
+  summarise(mu = mean(raw),
+            v  = var(raw),
             n  = n(),
             .groups = "drop") |>
   filter(n >= 5, mu > 0, v > 0)
@@ -114,9 +123,9 @@ p_c <- ggplot(mv_df, aes(x = mu, y = v)) +
   geom_point(colour = "#2166AC", size = 1.1, alpha = 0.45) +
   scale_x_log10(labels = scales::label_comma()) +
   scale_y_log10(labels = scales::label_comma()) +
-  labs(x     = "Mean EPG (log scale)",
-       y     = "Variance EPG (log scale)",
-       title = "(c) Overdispersion in egg counts") +
+  labs(x     = "Mean raw egg count (log scale)",
+       y     = "Variance of raw egg count (log scale)",
+       title = "(c) Overdispersion in raw egg counts") +
   theme_paper
 
 fig_sth <- p_a | p_b | p_c
@@ -133,10 +142,9 @@ ggsave("motivating_sth.pdf",
 cat("STH figure saved\n")
 
 # =============================================================================
-# FIGURE 2 — LF
+# FIGURE 2 — LF (unchanged)
 # =============================================================================
 
-# Panel d — MF locations
 lf_mf <- lf |> filter(diagnostic == "par")
 
 p_d <- ggplot() +
@@ -146,11 +154,10 @@ p_d <- ggplot() +
           aes(colour = Prevalence * 100),
           shape = 16, size = 1.8, alpha = 0.85) +
   prev_scale_pct() +
-  labs(title = "(d) MF locations") +
+  labs(title = "(a) MF locations") +
   theme_paper +
   theme(axis.title = element_blank(), legend.position = "right")
 
-# Panel e — ICT locations
 lf_ict <- lf |> filter(diagnostic == "ser")
 
 p_e <- ggplot() +
@@ -160,11 +167,10 @@ p_e <- ggplot() +
           aes(colour = Prevalence * 100),
           shape = 17, size = 1.8, alpha = 0.85) +
   prev_scale_pct() +
-  labs(title = "(e) ICT locations") +
+  labs(title = "(b) ICT locations") +
   theme_paper +
   theme(axis.title = element_blank(), legend.position = "right")
 
-# Panel f — MF vs ICT scatter
 lf_wide <- lf |>
   st_drop_geometry() |>
   select(IU_ID, LocationName, Country, diagnostic, Prevalence) |>
@@ -193,7 +199,7 @@ p_f <- ggplot(lf_wide,
   scale_shape_manual(values = country_shapes, name = "Country") +
   labs(x     = "MF prevalence (%)",
        y     = "ICT prevalence (%)",
-       title = "(f) MF vs ICT prevalence") +
+       title = "(c) MF vs ICT prevalence") +
   theme_paper +
   theme(legend.position = "right")
 
